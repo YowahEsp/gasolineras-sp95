@@ -34,6 +34,17 @@ const PROV = [
   ['49',41.70,-6.00],['50',41.60,-0.90],['51',35.89,-5.32],['52',35.29,-2.94]
 ];
 
+/* Estaciones con SP95 por provincia (01 a 52) en el censo oficial del 21/12/2026.
+   El Geoportal devuelve a veces listas incompletas sin avisar: esto las delata. */
+const CENSO = [
+  67, 144, 474, 221, 72, 245, 213, 772, 134, 146, 289, 189, 194,
+  207, 284, 108, 261, 283, 88, 131, 136, 112, 204, 159, 164, 82,
+  128, 858, 310, 439, 222, 90, 225, 65, 258, 226, 106, 243, 163,
+  76, 436, 42, 214, 65, 239, 622, 145, 128, 83, 217, 10, 12
+];
+const minimo = id => { const n = CENSO[+id - 1]; return Math.min(n - 2, Math.floor(n * 0.96)); };
+const INTENTOS = 5;
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Content-Type': 'application/json; charset=utf-8',
@@ -66,28 +77,42 @@ async function pedir(url, ms, opciones = {}) {
   return r.json();
 }
 
-async function deGeoportal(id) {
-  const j = await pedir(GEOPORTAL, 10000, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-    body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: id, idProducto: '1' })  // 1 = Gasolina 95 E5
-  });
-  const s = [];
-  for (const x of (j.estaciones || [])) {
-    const e = x.estacion || {};
-    if (restringida(e.tipoVenta)) continue;
-    const p = num(x.precio), la = num(e.coordenadaY_dec), lo = num(e.coordenadaX_dec);
-    if (!(p > 0) || la === null || lo === null) continue;
-    s.push({ n: txt(e.rotulo), d: txt(e.direccion), m: txt(e.municipio) || txt(e.localidad),
-             h: txt(e.horario), p, la, lo });
+/* Pide la provincia y, si faltan estaciones, repite y une las respuestas. */
+async function deGeoportal(id, traza) {
+  const todas = new Map();
+  let fallo = null;
+  for (let i = 0; i < INTENTOS && todas.size < minimo(id); i++) {
+    try {
+      const j = await pedir(GEOPORTAL, 10000, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: id, idProducto: '1' })  // 1 = Gasolina 95 E5
+      });
+      const lista = j.estaciones || [];
+      let utiles = 0;
+      for (const x of lista) {
+        const e = x.estacion || {};
+        const p = num(x.precio), la = num(e.coordenadaY_dec), lo = num(e.coordenadaX_dec);
+        if (!(p > 0) || la === null || lo === null) continue;
+        utiles++;
+        todas.set(e.id ?? la + ',' + lo, { r: restringida(e.tipoVenta),
+          n: txt(e.rotulo), d: txt(e.direccion), m: txt(e.municipio) || txt(e.localidad),
+          h: txt(e.horario), p, la, lo });
+      }
+      traza.push(utiles === lista.length ? utiles : utiles + '/' + lista.length);
+    } catch (e) { fallo = e; traza.push(e.message); }
   }
-  return s;
+  if (!todas.size) throw fallo || new Error('sin estaciones');
+  const s = [...todas.values()].filter(e => !e.r).map(({ r, ...e }) => e);
+  return { s, completa: todas.size >= minimo(id) };
 }
 
 async function deRest(id) {
   const j = await pedir(REST + '/EstacionesTerrestres/FiltroProvincia/' + id, 6000);
   const s = [];
+  let total = 0;
   for (const e of (j.ListaEESSPrecio || [])) {
+    if (num(e['Precio Gasolina 95 E5']) > 0) total++;
     if (restringida(e['Tipo Venta'])) continue;
     const p = num(e['Precio Gasolina 95 E5']);
     const la = num(e['Latitud']), lo = num(e['Longitud (WGS84)']);
@@ -95,26 +120,31 @@ async function deRest(id) {
     s.push({ n: txt(e['Rótulo']), d: txt(e['Dirección']), m: txt(e['Municipio']),
              h: txt(e['Horario']), p, la, lo });
   }
-  return s;
+  if (!s.length) throw new Error('sin estaciones');
+  return { s, completa: total >= minimo(id) };
 }
 
-/* Una provincia ya resumida, con caché. Solo se guarda lo que salió bien. */
+/* Una provincia ya resumida, con caché: 20 minutos si está completa; si faltan
+   estaciones, solo uno, para volver a intentarlo enseguida.                    */
 async function provincia(id, ctx, avisos) {
   const cache = caches.default;
-  const key = new Request('https://cache.local/prov/' + id + '/v3');
+  const key = new Request('https://cache.local/prov/' + id + '/v4');
   const hit = await cache.match(key);
   if (hit) return hit.json();
-  for (const [nombre, leer] of [['geoportal', deGeoportal], ['rest', deRest]]) {
+  let mejor = null;
+  const traza = [];
+  for (const [fuente, leer] of [['geoportal', deGeoportal], ['rest', deRest]]) {
     try {
-      const s = await leer(id);
-      if (!s.length) throw new Error('sin estaciones');
-      const pack = { f: ahora(), fuente: nombre, s };
-      ctx.waitUntil(cache.put(key, new Response(JSON.stringify(pack), {
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=' + TTL } })));
-      return pack;
-    } catch (e) { avisos.push(id + ' ' + nombre + ': ' + e.message); }
+      const { s, completa } = await leer(id, traza);
+      if (!mejor || s.length > mejor.s.length) mejor = { id, f: ahora(), fuente, completa, traza, s };
+      if (completa) break;
+      avisos.push(id + ' ' + fuente + ': faltan estaciones');
+    } catch (e) { avisos.push(id + ' ' + fuente + ': ' + e.message); }
   }
-  return null;
+  if (mejor) ctx.waitUntil(cache.put(key, new Response(JSON.stringify(mejor), {
+    headers: { 'Content-Type': 'application/json',
+               'Cache-Control': 'max-age=' + (mejor.completa ? TTL : 60) } })));
+  return mejor;
 }
 
 /* Pone en cada estación los km y minutos por carretera. false si OSRM no responde. */
@@ -176,7 +206,9 @@ async function precios(lat, lon, ctx) {
   }
   const cercanas = { med: med[40] ?? med[60],
     top: base.filter(e => e.km < Infinity).sort((a, b) => a.km - b.km).slice(0, 3).sort(barato) };
-  return responder({ fecha: packs[0].f, fuente: packs[0].fuente, ruta, prov,
+  const incompletas = prov.filter(id => !packs.some(p => p.id === id && p.completa));
+  const listas = Object.fromEntries(packs.map(p => [p.id, p.traza]));   // recibidas en cada intento
+  return responder({ fecha: packs[0].f, fuente: packs[0].fuente, ruta, prov, incompletas, listas,
                      descartes: cerca.length - limpio.length, avisos, buckets, cercanas });
 }
 

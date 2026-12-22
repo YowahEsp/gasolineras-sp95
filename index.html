@@ -549,7 +549,7 @@ async function directo(lat, lon) {
 /* Primero el Worker (gasta menos datos); si no trae precios, el Ministerio. */
 async function obtener(lat, lon) {
   try {
-    const d = await pedir(API + '/?lat=' + lat + '&lon=' + lon, 20000);
+    const d = await pedir(API + '/?lat=' + lat + '&lon=' + lon, 30000);
     if (d && d.fecha && d.buckets) return d;
   } catch { /* plan B */ }
   return directo(lat, lon);
@@ -623,6 +623,9 @@ function pintar() {
   }
   if (datos.ruta === false) {
     texto += ' El servicio de rutas no responde, así que las distancias se quedan cortas.';
+  }
+  if (datos.incompletas && datos.incompletas.length) {
+    texto += ' Ojo: el Ministerio ha enviado la lista incompleta y puede faltar alguna más barata. Pulsa «Actualizar» en un minuto.';
   }
   aviso(texto);
 
