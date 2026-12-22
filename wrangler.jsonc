@@ -1,0 +1,9 @@
+{
+  // Despliegue del Worker «gasolineras-sp95» en Cloudflare (Workers Builds).
+  // El nombre debe coincidir con el del panel de Cloudflare.
+  "name": "gasolineras-sp95",
+  "main": "worker.js",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": true,
+  "keep_vars": true
+}
