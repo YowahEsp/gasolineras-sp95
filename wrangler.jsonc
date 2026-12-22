@@ -3,7 +3,7 @@
   // El nombre debe coincidir con el del panel de Cloudflare.
   "name": "gasolineras-sp95",
   "main": "worker.js",
-  "compatibility_date": "2026-09-01",
+  "compatibility_date": "2026-08-02",
   "workers_dev": true,
   "keep_vars": true
 }
