@@ -258,6 +258,9 @@
 <script>
 /* ------------------------------------------------------------------ */
 const API = 'https://gasolineras-sp95.esperance.workers.dev';
+/* Dirección del servicio del Ministerio desde diciembre de 2026. La anterior
+   (sedeaplicaciones.minetur.gob.es) dejó de funcionar.                    */
+const MITECO = 'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes';
 const DEPOSITO = 30;               // litros de referencia (Ignis: depósito de 32 L)
 const CONSUMO  = 6.0;              // L/100 km reales, para valorar el desvío
 /* ------------------------------------------------------------------ */
@@ -416,18 +419,155 @@ async function buscarLocalidad() {
   }
 }
 
+/* ============ consulta directa al Ministerio ============
+   Plan B: si el Worker no trae precios, el propio móvil descarga las
+   provincias cercanas y aplica las mismas reglas que el Worker.          */
+const RADIOS = [2, 5, 10, 20, 40, 60];
+const POR_RADIO = 10, MAX_RUTA = 45, FRESCO = 20 * 60000;
+const OSRM = 'https://router.project-osrm.org/table/v1/driving/';
+/* Centroides provinciales (código INE, lat, lon): solo deciden qué provincias se piden. */
+const PROV = [
+  ['01',42.85,-2.75],['02',38.83,-1.95],['03',38.50,-0.60],['04',37.20,-2.35],
+  ['05',40.55,-5.00],['06',38.70,-6.30],['07',39.60, 2.90],['08',41.70, 1.95],
+  ['09',42.35,-3.55],['10',39.75,-6.20],['11',36.60,-5.75],['12',40.20,-0.20],
+  ['13',38.90,-3.90],['14',37.95,-4.75],['15',43.15,-8.45],['16',39.95,-2.10],
+  ['17',42.15, 2.60],['18',37.30,-3.20],['19',40.85,-2.55],['20',43.15,-2.20],
+  ['21',37.65,-6.75],['22',42.25,-0.20],['23',38.00,-3.40],['24',42.60,-5.85],
+  ['25',42.00, 1.00],['26',42.30,-2.45],['27',42.95,-7.40],['28',40.45,-3.70],
+  ['29',36.80,-4.70],['30',38.05,-1.50],['31',42.70,-1.65],['32',42.20,-7.55],
+  ['33',43.30,-6.05],['34',42.30,-4.55],['35',28.50,-14.60],['36',42.40,-8.55],
+  ['37',40.80,-6.05],['38',28.40,-16.90],['39',43.20,-4.00],['40',41.15,-4.00],
+  ['41',37.55,-5.80],['42',41.75,-2.50],['43',41.10, 0.80],['44',40.65,-0.85],
+  ['45',39.85,-4.30],['46',39.45,-0.80],['47',41.65,-4.75],['48',43.20,-2.85],
+  ['49',41.70,-6.00],['50',41.60,-0.90],['51',35.89,-5.32],['52',35.29,-2.94]
+];
+const provincias = new Map();      // id -> { t, f, s }
+
+function hav(la1, lo1, la2, lo2) {
+  const g = Math.PI / 180, dLa = (la2 - la1) * g, dLo = (lo2 - lo1) * g;
+  const a = Math.sin(dLa / 2) ** 2 +
+            Math.cos(la1 * g) * Math.cos(la2 * g) * Math.sin(dLo / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(a));
+}
+const num = s => {
+  const v = parseFloat(String(s ?? '').replace(',', '.'));
+  return Number.isFinite(v) ? v : null;
+};
+
+async function pedir(url, ms) {
+  const ctrl = new AbortController();
+  const reloj = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(reloj); }
+}
+
+async function provincia(id) {
+  const previa = provincias.get(id);
+  if (previa && Date.now() - previa.t < FRESCO) return previa;
+  const j = await pedir(MITECO + '/EstacionesTerrestres/FiltroProvincia/' + id, 25000);
+  if (!Array.isArray(j.ListaEESSPrecio) || !j.ListaEESSPrecio.length) throw new Error('Sin datos');
+  const s = [];
+  for (const e of j.ListaEESSPrecio) {
+    /* "R" = venta restringida (cooperativas, flotas): no se puede repostar. */
+    if (String(e['Tipo Venta'] || '').trim().toUpperCase() === 'R') continue;
+    const p = num(e['Precio Gasolina 95 E5']);
+    const la = num(e['Latitud']), lo = num(e['Longitud (WGS84)']);
+    if (p === null || p <= 0 || la === null || lo === null) continue;
+    s.push({ n: (e['Rótulo'] || '').trim(), d: (e['Dirección'] || '').trim(),
+             m: (e['Municipio'] || '').trim(), h: (e['Horario'] || '').trim(), p, la, lo });
+  }
+  const pack = { t: Date.now(), f: j.Fecha || null, s };
+  provincias.set(id, pack);
+  return pack;
+}
+
+/* Pone en cada estación los km y minutos por carretera. false si OSRM no responde. */
+async function porCarretera(lat, lon, lista) {
+  if (!lista.length) return false;
+  const coords = [lon.toFixed(6) + ',' + lat.toFixed(6)]
+    .concat(lista.map(e => e.lo.toFixed(6) + ',' + e.la.toFixed(6))).join(';');
+  try {
+    const j = await pedir(OSRM + coords +
+      '?sources=0&destinations=all&annotations=distance,duration&skip_waypoints=true', 6000);
+    const d = j.distances[0], t = j.durations && j.durations[0];
+    let ok = 0;
+    lista.forEach((e, i) => {
+      if (typeof d[i + 1] !== 'number') { e.km = Infinity; return; }   // sin carretera hasta allí
+      e.km = Math.round(d[i + 1] / 10) / 100;
+      if (t && typeof t[i + 1] === 'number') e.min = Math.round(t[i + 1] / 60);
+      ok++;
+    });
+    if (ok) return true;
+  } catch { /* se queda con la línea recta */ }
+  lista.forEach(e => { e.km = e.recta; });
+  return false;
+}
+
+async function directo(lat, lon) {
+  const orden = PROV.map(p => ({ id: p[0], d: hav(lat, lon, p[1], p[2]) })).sort((a, b) => a.d - b.d);
+  const ids = orden.filter(p => p.d <= orden[0].d + 130).slice(0, 4).map(p => p.id);
+  const packs = (await Promise.allSettled(ids.map(provincia)))
+    .filter(x => x.status === 'fulfilled').map(x => x.value);
+  if (!packs.length) throw new Error('El Ministerio no responde');
+
+  const cerca = [];
+  for (const pk of packs) for (const e of pk.s) {
+    const km = Math.round(hav(lat, lon, e.la, e.lo) * 100) / 100;
+    if (km <= 60) cerca.push({ ...e, km, recta: km });
+  }
+  const mediana = l => l.length ? l.map(e => e.p).sort((a, b) => a - b)[Math.floor(l.length / 2)] : null;
+  const barato = (a, b) => a.p - b.p || a.km - b.km;
+
+  /* Fuera los precios imposibles (errores al declararlos). */
+  const mG = mediana(cerca);
+  const limpio = cerca.filter(e => e.p >= mG * 0.65 && e.p <= mG * 1.6);
+
+  const med = {}, cand = new Set();
+  /* Las más próximas van siempre: son la respuesta si el radio está vacío. */
+  limpio.slice().sort((a, b) => a.recta - b.recta).slice(0, 8).forEach(e => cand.add(e));
+  for (const r of RADIOS) {
+    const dentro = limpio.filter(e => e.recta <= r);
+    med[r] = mediana(dentro);
+    dentro.sort(barato).slice(0, POR_RADIO).forEach(e => cand.add(e));
+  }
+  const aRutar = [...cand].slice(0, MAX_RUTA);
+  const ruta = await porCarretera(lat, lon, aRutar);
+  const base = ruta ? aRutar : limpio;
+
+  const buckets = {};
+  for (const r of RADIOS) {
+    buckets[r] = { med: med[r], top: base.filter(e => e.km <= r).sort(barato).slice(0, 5) };
+  }
+  const cercanas = { med: med[40] ?? med[60],
+    top: base.filter(e => e.km < Infinity).sort((a, b) => a.km - b.km).slice(0, 3).sort(barato) };
+  return { fecha: packs.map(p => p.f).find(Boolean) || null, ruta, prov: ids, buckets, cercanas };
+}
+
+/* Primero el Worker (gasta menos datos); si no trae precios, el Ministerio. */
+async function obtener(lat, lon) {
+  try {
+    const d = await pedir(API + '/?lat=' + lat + '&lon=' + lon, 9000);
+    if (d && d.fecha && d.buckets) return d;
+  } catch { /* plan B */ }
+  return directo(lat, lon);
+}
+
 /* ============ consulta ============ */
 async function consultar(lat, lon) {
   origen = { lat, lon };
   ocupado(true, 'Consultando precios…');
   esqueleto();
   try {
-    const r = await fetch(API + '/?lat=' + lat + '&lon=' + lon);
-    if (!r.ok) throw new Error();
-    datos = await r.json();
+    datos = await obtener(lat, lon);
     pintar();
   } catch {
-    aviso('No he podido conectar con el servicio de precios. Inténtalo en un minuto.', 'error');
+    datos = null;
+    aviso(navigator.onLine === false
+      ? 'El móvil no tiene conexión.'
+      : 'El servicio de precios del Ministerio no responde. Inténtalo en unos minutos.', 'error');
     elSalida.innerHTML = '';
   } finally {
     ocupado(false);
