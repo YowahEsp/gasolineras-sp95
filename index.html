@@ -549,7 +549,7 @@ async function directo(lat, lon) {
 /* Primero el Worker (gasta menos datos); si no trae precios, el Ministerio. */
 async function obtener(lat, lon) {
   try {
-    const d = await pedir(API + '/?lat=' + lat + '&lon=' + lon, 9000);
+    const d = await pedir(API + '/?lat=' + lat + '&lon=' + lon, 20000);
     if (d && d.fecha && d.buckets) return d;
   } catch { /* plan B */ }
   return directo(lat, lon);
@@ -567,7 +567,7 @@ async function consultar(lat, lon) {
     datos = null;
     aviso(navigator.onLine === false
       ? 'El móvil no tiene conexión.'
-      : 'El servicio de precios del Ministerio no responde. Inténtalo en unos minutos.', 'error');
+      : 'El servicio de precios del Ministerio no responde. Si usas una VPN, prueba a desactivarla un momento.', 'error');
     elSalida.innerHTML = '';
   } finally {
     ocupado(false);
